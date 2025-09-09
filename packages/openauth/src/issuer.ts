@@ -171,7 +171,7 @@ export interface AuthorizationState {
   response_type: string
   state: string
   client_id: string
-  audience?: string
+  audience?: string | string[]
   pkce?: {
     challenge: string
     method: "S256"
@@ -418,11 +418,22 @@ export interface IssuerInput<
    * - Compare `redirectURI` to the request's hostname or the `x-forwarded-host` header. If they
    *   are from the same sub-domain level, then allow.
    *
+   * The audience parameter can be used to validate that the client is allowed to request
+   * tokens for specific resource servers.
+   *
    * @example
    * ```ts
    * {
    *   allow: async (input, req) => {
-   *     // Allow all clients
+   *     // Validate client and audience
+   *     if (input.audience) {
+   *       // Custom validation logic for audience
+   *       const allowedAudiences = ["https://api.example.com"]
+   *       const audiences = Array.isArray(input.audience) ? input.audience : [input.audience]
+   *       if (!audiences.every(aud => allowedAudiences.includes(aud))) {
+   *         return false
+   *       }
+   *     }
    *     return true
    *   }
    * }
@@ -432,7 +443,7 @@ export interface IssuerInput<
     input: {
       clientID: string
       redirectURI: string
-      audience?: string
+      audience?: string | string[]
     },
     req: Request,
   ): Promise<boolean>
@@ -530,6 +541,7 @@ export function issuer<
                 type: type as string,
                 properties,
                 clientID: authorization.client_id,
+                audience: authorization.audience,
                 ttl: {
                   access: subjectOpts?.ttl?.access ?? ttlAccess,
                   refresh: subjectOpts?.ttl?.refresh ?? ttlRefresh,
@@ -554,6 +566,7 @@ export function issuer<
                   subject,
                   redirectURI: authorization.redirect_uri,
                   clientID: authorization.client_id,
+                  audience: authorization.audience,
                   pkce: authorization.pkce,
                   ttl: {
                     access: subjectOpts?.ttl?.access ?? ttlAccess,
@@ -653,6 +666,7 @@ export function issuer<
       properties: any
       subject: string
       clientID: string
+      audience?: string | string[]
       ttl: {
         access: number
         refresh: number
@@ -690,7 +704,7 @@ export function issuer<
         mode: "access",
         type: value.type,
         properties: value.properties,
-        aud: value.clientID,
+        aud: value.audience || value.clientID,
         iss: issuer(ctx),
         sub: value.subject,
       })
@@ -815,6 +829,7 @@ export function issuer<
           clientID: string
           redirectURI: string
           subject: string
+          audience?: string | string[]
           ttl: {
             access: number
             refresh: number
@@ -877,7 +892,10 @@ export function issuer<
             )
           }
         }
-        const tokens = await generateTokens(c, payload)
+        const tokens = await generateTokens(c, {
+          ...payload,
+          audience: payload.audience,
+        })
         await Storage.remove(storage, key)
         return c.json({
           access_token: tokens.access,
@@ -905,6 +923,7 @@ export function issuer<
           properties: any
           clientID: string
           subject: string
+          audience?: string | string[]
           ttl: {
             access: number
             refresh: number
@@ -944,9 +963,16 @@ export function issuer<
             400,
           )
         }
-        const tokens = await generateTokens(c, payload, {
-          generateRefreshToken,
-        })
+        const tokens = await generateTokens(
+          c,
+          {
+            ...payload,
+            audience: payload.audience,
+          },
+          {
+            generateRefreshToken,
+          },
+        )
         return c.json({
           access_token: tokens.access,
           refresh_token: tokens.refresh,
@@ -968,6 +994,7 @@ export function issuer<
           )
         const clientID = form.get("client_id")
         const clientSecret = form.get("client_secret")
+        const audience = form.get("audience")
         if (!clientID)
           return c.json({ error: "missing `client_id` form value" }, 400)
         if (!clientSecret)
@@ -986,6 +1013,7 @@ export function issuer<
                   opts?.subject || (await resolveSubject(type, properties)),
                 properties,
                 clientID: clientID.toString(),
+                audience: audience ? audience.toString() : undefined,
                 ttl: {
                   access: opts?.ttl?.access ?? ttlAccess,
                   refresh: opts?.ttl?.refresh ?? ttlRefresh,
@@ -1015,7 +1043,12 @@ export function issuer<
     const redirect_uri = c.req.query("redirect_uri")
     const state = c.req.query("state")
     const client_id = c.req.query("client_id")
-    const audience = c.req.query("audience")
+    const audienceParam = c.req.query("audience")
+    const audience = audienceParam
+      ? audienceParam.includes(" ")
+        ? audienceParam.split(" ")
+        : audienceParam
+      : undefined
     const code_challenge = c.req.query("code_challenge")
     const code_challenge_method = c.req.query("code_challenge_method")
     const authorization: AuthorizationState = {

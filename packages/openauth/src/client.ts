@@ -178,6 +178,26 @@ export interface AuthorizeOptions {
    * If there's only one provider configured, the user will be redirected to that.
    */
   provider?: string
+  /**
+   * The audience (resource server) that the access token is intended for.
+   *
+   * ```ts
+   * {
+   *   audience: "https://api.example.com"
+   * }
+   * ```
+   *
+   * Can be a string or array of strings for multiple audiences.
+   *
+   * ```ts
+   * {
+   *   audience: ["https://api1.example.com", "https://api2.example.com"]
+   * }
+   * ```
+   *
+   * If not specified, the client_id will be used as the audience (default behavior).
+   */
+  audience?: string | string[]
 }
 
 export interface AuthorizeResult {
@@ -588,6 +608,12 @@ export function createClient(input: ClientInput): Client {
       result.searchParams.set("response_type", response)
       result.searchParams.set("state", challenge.state)
       if (opts?.provider) result.searchParams.set("provider", opts.provider)
+      if (opts?.audience) {
+        const audienceStr = Array.isArray(opts.audience)
+          ? opts.audience.join(" ")
+          : opts.audience
+        result.searchParams.set("audience", audienceStr)
+      }
       if (opts?.pkce && response === "code") {
         const pkce = await generatePKCE()
         result.searchParams.set("code_challenge_method", "S256")

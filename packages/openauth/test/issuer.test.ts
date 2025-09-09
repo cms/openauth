@@ -12,6 +12,7 @@ import { createClient } from "../src/client.js"
 import { createSubjects } from "../src/subject.js"
 import { MemoryStorage } from "../src/storage/memory.js"
 import { Provider } from "../src/provider/provider.js"
+import { decodeJwt } from "jose"
 
 const subjects = createSubjects({
   user: object({
@@ -389,5 +390,383 @@ describe("user info", () => {
     const userinfo = await response.json()
 
     expect(userinfo).toStrictEqual({ userID: "123" })
+  })
+})
+
+describe("audience", () => {
+  test("single audience in authorization code flow", async () => {
+    const customAudience = "https://api.example.com"
+    const issuerConfig = {
+      storage,
+      subjects,
+      allow: async (input) => {
+        // Validate that the audience is being passed to allow function
+        expect(input.audience).toBe(customAudience)
+        return true
+      },
+      providers: {
+        dummy: {
+          type: "dummy",
+          init(route, ctx) {
+            route.get("/authorize", async (c) => {
+              return ctx.success(c, {
+                email: "foo@bar.com",
+              })
+            })
+          },
+        } satisfies Provider<{ email: string }>,
+      },
+      success: async (ctx, value) => {
+        if (value.provider === "dummy") {
+          return ctx.subject("user", {
+            userID: "123",
+          })
+        }
+        throw new Error("Invalid provider: " + value.provider)
+      },
+    }
+    const auth = issuer(issuerConfig)
+
+    const client = createClient({
+      issuer: "https://auth.example.com",
+      clientID: "123",
+      fetch: (a, b) => Promise.resolve(auth.request(a, b)),
+    })
+
+    // Start authorization with custom audience
+    const { challenge, url } = await client.authorize(
+      "https://client.example.com/callback",
+      "code",
+      {
+        pkce: true,
+        audience: customAudience,
+      },
+    )
+
+    // Follow the authorization flow
+    let response = await auth.request(url)
+    expect(response.status).toBe(302)
+    response = await auth.request(response.headers.get("location")!, {
+      headers: {
+        cookie: response.headers.get("set-cookie")!,
+      },
+    })
+    expect(response.status).toBe(302)
+    const location = new URL(response.headers.get("location")!)
+    const code = location.searchParams.get("code")
+    expect(code).not.toBeNull()
+
+    // Exchange code for tokens
+    const exchanged = await client.exchange(
+      code!,
+      "https://client.example.com/callback",
+      challenge.verifier,
+    )
+    expect(exchanged.err).toBe(false)
+    if (!exchanged.err) {
+      // Decode the access token to verify the audience
+      const decoded = decodeJwt(exchanged.tokens.access)
+      expect(decoded.aud).toBe(customAudience)
+
+      // Verify the token
+      const verified = await client.verify(subjects, exchanged.tokens.access)
+      expect(verified.aud).toBe(customAudience)
+    }
+  })
+
+  test("multiple audiences in authorization code flow", async () => {
+    const audiences = ["https://api1.example.com", "https://api2.example.com"]
+    const issuerConfig = {
+      storage,
+      subjects,
+      allow: async (input) => {
+        // Validate that the audiences are being passed to allow function
+        expect(input.audience).toEqual(audiences)
+        return true
+      },
+      providers: {
+        dummy: {
+          type: "dummy",
+          init(route, ctx) {
+            route.get("/authorize", async (c) => {
+              return ctx.success(c, {
+                email: "foo@bar.com",
+              })
+            })
+          },
+        } satisfies Provider<{ email: string }>,
+      },
+      success: async (ctx, value) => {
+        if (value.provider === "dummy") {
+          return ctx.subject("user", {
+            userID: "456",
+          })
+        }
+        throw new Error("Invalid provider: " + value.provider)
+      },
+    }
+    const auth = issuer(issuerConfig)
+
+    const client = createClient({
+      issuer: "https://auth.example.com",
+      clientID: "456",
+      fetch: (a, b) => Promise.resolve(auth.request(a, b)),
+    })
+
+    // Start authorization with multiple audiences
+    const { challenge, url } = await client.authorize(
+      "https://client.example.com/callback",
+      "code",
+      {
+        pkce: true,
+        audience: audiences,
+      },
+    )
+
+    // Follow the authorization flow
+    let response = await auth.request(url)
+    expect(response.status).toBe(302)
+    response = await auth.request(response.headers.get("location")!, {
+      headers: {
+        cookie: response.headers.get("set-cookie")!,
+      },
+    })
+    expect(response.status).toBe(302)
+    const location = new URL(response.headers.get("location")!)
+    const code = location.searchParams.get("code")
+    expect(code).not.toBeNull()
+
+    // Exchange code for tokens
+    const exchanged = await client.exchange(
+      code!,
+      "https://client.example.com/callback",
+      challenge.verifier,
+    )
+    expect(exchanged.err).toBe(false)
+    if (!exchanged.err) {
+      // Decode the access token to verify the audiences
+      const decoded = decodeJwt(exchanged.tokens.access)
+      expect(decoded.aud).toEqual(audiences)
+    }
+  })
+
+  test("no audience defaults to client_id", async () => {
+    const issuerConfig = {
+      storage,
+      subjects,
+      allow: async () => true,
+      providers: {
+        dummy: {
+          type: "dummy",
+          init(route, ctx) {
+            route.get("/authorize", async (c) => {
+              return ctx.success(c, {
+                email: "foo@bar.com",
+              })
+            })
+          },
+        } satisfies Provider<{ email: string }>,
+      },
+      success: async (ctx, value) => {
+        if (value.provider === "dummy") {
+          return ctx.subject("user", {
+            userID: "789",
+          })
+        }
+        throw new Error("Invalid provider: " + value.provider)
+      },
+    }
+    const auth = issuer(issuerConfig)
+
+    const clientID = "789"
+    const client = createClient({
+      issuer: "https://auth.example.com",
+      clientID,
+      fetch: (a, b) => Promise.resolve(auth.request(a, b)),
+    })
+
+    // Start authorization without audience
+    const { challenge, url } = await client.authorize(
+      "https://client.example.com/callback",
+      "code",
+      {
+        pkce: true,
+      },
+    )
+
+    // Follow the authorization flow
+    let response = await auth.request(url)
+    expect(response.status).toBe(302)
+    response = await auth.request(response.headers.get("location")!, {
+      headers: {
+        cookie: response.headers.get("set-cookie")!,
+      },
+    })
+    expect(response.status).toBe(302)
+    const location = new URL(response.headers.get("location")!)
+    const code = location.searchParams.get("code")
+    expect(code).not.toBeNull()
+
+    // Exchange code for tokens
+    const exchanged = await client.exchange(
+      code!,
+      "https://client.example.com/callback",
+      challenge.verifier,
+    )
+    expect(exchanged.err).toBe(false)
+    if (!exchanged.err) {
+      // Decode the access token to verify audience defaults to clientID
+      const decoded = decodeJwt(exchanged.tokens.access)
+      expect(decoded.aud).toBe(clientID)
+
+      // Verify the token
+      const verified = await client.verify(subjects, exchanged.tokens.access)
+      expect(verified.aud).toBe(clientID)
+    }
+  })
+
+  test("refresh token maintains original audience", async () => {
+    const customAudience = "https://api.example.com"
+    const issuerConfig = {
+      storage,
+      subjects,
+      allow: async () => true,
+      ttl: {
+        access: 1, // Very short access token TTL for testing
+        refresh: 6000,
+      },
+      providers: {
+        dummy: {
+          type: "dummy",
+          init(route, ctx) {
+            route.get("/authorize", async (c) => {
+              return ctx.success(c, {
+                email: "foo@bar.com",
+              })
+            })
+          },
+        } satisfies Provider<{ email: string }>,
+      },
+      success: async (ctx, value) => {
+        if (value.provider === "dummy") {
+          return ctx.subject("user", {
+            userID: "999",
+          })
+        }
+        throw new Error("Invalid provider: " + value.provider)
+      },
+    }
+    const auth = issuer(issuerConfig)
+
+    const client = createClient({
+      issuer: "https://auth.example.com",
+      clientID: "999",
+      fetch: (a, b) => Promise.resolve(auth.request(a, b)),
+    })
+
+    // Start authorization with custom audience
+    const { challenge, url } = await client.authorize(
+      "https://client.example.com/callback",
+      "code",
+      {
+        pkce: true,
+        audience: customAudience,
+      },
+    )
+
+    // Follow the authorization flow
+    let response = await auth.request(url)
+    expect(response.status).toBe(302)
+    response = await auth.request(response.headers.get("location")!, {
+      headers: {
+        cookie: response.headers.get("set-cookie")!,
+      },
+    })
+    expect(response.status).toBe(302)
+    const location = new URL(response.headers.get("location")!)
+    const code = location.searchParams.get("code")
+    expect(code).not.toBeNull()
+
+    // Exchange code for tokens
+    const exchanged = await client.exchange(
+      code!,
+      "https://client.example.com/callback",
+      challenge.verifier,
+    )
+    expect(exchanged.err).toBe(false)
+    if (!exchanged.err) {
+      // Wait for access token to expire
+      setSystemTime(new Date("1/1/2024 00:00:02"))
+
+      // Refresh the token
+      const refreshed = await client.refresh(exchanged.tokens.refresh)
+      expect(refreshed.err).toBe(false)
+      if (!refreshed.err && refreshed.tokens) {
+        // Decode the new access token to verify it maintains the original audience
+        const decoded = decodeJwt(refreshed.tokens.access)
+        expect(decoded.aud).toBe(customAudience)
+      }
+    }
+  })
+
+  test("allow function can reject based on audience", async () => {
+    const invalidAudience = "https://unauthorized.example.com"
+    const issuerConfig = {
+      storage,
+      subjects,
+      allow: async (input) => {
+        // Only allow specific audiences
+        const allowedAudiences = ["https://api.example.com"]
+        if (input.audience) {
+          const audiences = Array.isArray(input.audience)
+            ? input.audience
+            : [input.audience]
+          return audiences.every((aud) => allowedAudiences.includes(aud))
+        }
+        return true
+      },
+      providers: {
+        dummy: {
+          type: "dummy",
+          init(route, ctx) {
+            route.get("/authorize", async (c) => {
+              return ctx.success(c, {
+                email: "foo@bar.com",
+              })
+            })
+          },
+        } satisfies Provider<{ email: string }>,
+      },
+      success: async (ctx, value) => {
+        if (value.provider === "dummy") {
+          return ctx.subject("user", {
+            userID: "111",
+          })
+        }
+        throw new Error("Invalid provider: " + value.provider)
+      },
+    }
+    const auth = issuer(issuerConfig)
+
+    const client = createClient({
+      issuer: "https://auth.example.com",
+      clientID: "111",
+      fetch: (a, b) => Promise.resolve(auth.request(a, b)),
+    })
+
+    // Start authorization with invalid audience
+    const { url } = await client.authorize(
+      "https://client.example.com/callback",
+      "code",
+      {
+        audience: invalidAudience,
+      },
+    )
+
+    // Request should be rejected
+    const response = await auth.request(url)
+    expect(response.status).toBe(302)
+    const location = new URL(response.headers.get("location")!)
+    expect(location.searchParams.get("error")).toBe("unauthorized_client")
   })
 })
